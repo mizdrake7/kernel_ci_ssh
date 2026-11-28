@@ -1,0 +1,380 @@
+name: Build AirStorm Kernel
+run-name: "AirStorm Build (${{ inputs.branch || 'default' }})${{ inputs.publish_release && ' [Release]' || '' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch or tag to clone (leave empty for default branch)"
+        type: string
+        required: false
+        default: ""
+      publish_release:
+        description: "Publish output zip & SHA256 checksums to GitHub Releases"
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: "Custom release tag (optional; auto-generated if empty)"
+        type: string
+        required: false
+        default: ""
+      free_disk_space:
+        description: "Free ~30 GB by removing preinstalled SDKs (parallel)"
+        type: boolean
+        required: false
+        default: true
+      keep_ssh_open:
+        description: "Keep tmate SSH open after build/failure until you stop it"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: airstorm-build-${{ inputs.branch || 'default' }}
+  cancel-in-progress: false
+
+env:
+  KERNEL_REPO: https://github.com/mizdrake7/kernel_xiaomi_air
+  KERNEL_DIR: kernel_xiaomi_air
+  BUILD_SCRIPT: AirStorm-air_build.sh
+  GIT_USER_NAME: Subham Nayak
+  GIT_USER_EMAIL: fstab.subhu@gmail.com
+
+jobs:
+  build:
+    name: Build Kernel (Ubuntu 22.04)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Start tmate SSH (detached)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmate openssh-client
+
+          mkdir -p "$HOME/.ssh"
+          if [ ! -f "$HOME/.ssh/id_rsa" ]; then
+            ssh-keygen -t rsa -b 4096 -N "" -f "$HOME/.ssh/id_rsa" -q
+          fi
+
+          tmate -S /tmp/tmate.sock new-session -d
+          if timeout 900 tmate -S /tmp/tmate.sock wait tmate-ready; then
+            SSH_CMD="$(tmate -S /tmp/tmate.sock display -p '#{tmate_ssh}')"
+            WEB_URL="$(tmate -S /tmp/tmate.sock display -p '#{tmate_web}')"
+            echo "=========================================="
+            echo "tmate SSH: $SSH_CMD"
+            echo "tmate Web: $WEB_URL"
+            echo "=========================================="
+          else
+            echo "::warning::tmate failed to connect within 15m; continuing build without live SSH."
+            tmate -S /tmp/tmate.sock show-messages || true
+            tmate -S /tmp/tmate.sock kill-server || true
+          fi
+
+      - name: Free disk space
+        if: ${{ inputs.free_disk_space }}
+        run: |
+          echo "Disk usage before cleanup:"
+          df -h /
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /opt/ghc &
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          wait
+          echo "Disk usage after cleanup:"
+          df -h /
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git \
+            git-lfs \
+            curl \
+            wget \
+            unzip \
+            zip \
+            tar \
+            patch \
+            perl \
+            rsync \
+            file \
+            ca-certificates \
+            build-essential \
+            gcc \
+            g++ \
+            make \
+            cmake \
+            automake \
+            autoconf \
+            m4 \
+            pkg-config \
+            llvm \
+            clang \
+            lld \
+            ccache \
+            busybox \
+            cpio \
+            flex \
+            bison \
+            bc \
+            kmod \
+            dwarves \
+            device-tree-compiler \
+            libselinux1-dev \
+            libxml2 \
+            libxml2-dev \
+            libxml2-utils \
+            libncurses5 \
+            libtinfo5 \
+            libncurses-dev \
+            libssl-dev \
+            libelf-dev \
+            libdw-dev \
+            zlib1g-dev \
+            xsltproc \
+            xz-utils \
+            zstd \
+            lz4 \
+            gzip \
+            bzip2 \
+            pigz \
+            python3 \
+            python-is-python3 \
+            python3-pip \
+            python3-venv
+
+      - name: Verify toolchain shared libraries
+        run: |
+          sudo ldconfig
+          for lib in libxml2.so.2 libtinfo.so.5 libncurses.so.5; do
+            if ! ldconfig -p | grep -q "$lib"; then
+              echo "::error::Required shared library $lib was not found in ldconfig cache."
+              exit 1
+            fi
+          done
+          ldconfig -p | grep -E "libxml2\.so\.2|libtinfo\.so\.5|libncurses\.so\.5"
+
+      - name: Install Google repo tool
+        run: |
+          sudo mkdir -p /usr/local/bin
+          sudo curl -fsSL --retry 3 --retry-delay 2 \
+            -o /usr/local/bin/repo \
+            https://storage.googleapis.com/git-repo-downloads/repo
+          sudo chmod a+rx /usr/local/bin/repo
+          command -v repo
+          repo --version || true
+
+      - name: Configure Git
+        run: |
+          git config --global user.name "$GIT_USER_NAME"
+          git config --global user.email "$GIT_USER_EMAIL"
+          git config --global color.ui false
+          git config --global advice.detachedHead false
+
+      - name: Clone kernel repository
+        id: clone
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          if [ -n "$BRANCH" ]; then
+            git clone -b "$BRANCH" "$KERNEL_REPO" "$KERNEL_DIR"
+          else
+            git clone "$KERNEL_REPO" "$KERNEL_DIR"
+          fi
+
+          cd "$KERNEL_DIR"
+          RESOLVED_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short=8 HEAD)"
+          COMMIT_SUBJECT="$(git log -1 --pretty=%s)"
+
+          {
+            echo "branch=${RESOLVED_BRANCH}"
+            echo "sha=${COMMIT_SHA}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "subject<<EOF_SUBJECT"
+            echo "${COMMIT_SUBJECT}"
+            echo "EOF_SUBJECT"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Cloned ${KERNEL_REPO} (${RESOLVED_BRANCH} @ ${SHORT_SHA})"
+          echo "Latest commit: ${COMMIT_SUBJECT}"
+
+      - name: Build kernel
+        id: build
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          if [ ! -f "$BUILD_SCRIPT" ]; then
+            echo "::error::Build script '$BUILD_SCRIPT' not found in $(pwd)."
+            ls -la
+            exit 1
+          fi
+
+          touch "$GITHUB_WORKSPACE/.build_start_marker"
+          SECONDS=0
+          bash "$BUILD_SCRIPT"
+
+          MINS=$((SECONDS / 60))
+          SECS=$((SECONDS % 60))
+          echo "duration=${MINS}m ${SECS}s" >> "$GITHUB_OUTPUT"
+          echo "Build completed in ${MINS}m ${SECS}s"
+
+      - name: Collect output zip and checksums
+        id: collect
+        run: |
+          OUT_DIR="$GITHUB_WORKSPACE/build_output"
+          mkdir -p "$OUT_DIR"
+
+          copy_matches() {
+            while IFS= read -r -d '' file; do
+              base="$(basename "$file")"
+              dest="$OUT_DIR/$base"
+              if [ -e "$dest" ]; then
+                dest="$OUT_DIR/${base%.zip}_$(date +%s%N).zip"
+              fi
+              cp -v "$file" "$dest"
+            done
+          }
+
+          {
+            find "$GITHUB_WORKSPACE" "$HOME" -maxdepth 6 \
+              -path "$OUT_DIR" -prune -o \
+              -path "*/.git" -prune -o \
+              -path "$HOME/.cache" -prune -o \
+              -type f -newer "$GITHUB_WORKSPACE/.build_start_marker" \
+              -iname "*AirStorm*.zip" -print0 2>/dev/null || true
+          } | sort -zu | copy_matches
+
+          shopt -s nullglob
+          zips=("$OUT_DIR"/*.zip)
+
+          if [ "${#zips[@]}" -eq 0 ]; then
+            {
+              find "$GITHUB_WORKSPACE" "$HOME" -maxdepth 6 \
+                -path "$OUT_DIR" -prune -o \
+                -path "*/.git" -prune -o \
+                -path "$HOME/.cache" -prune -o \
+                -type f -newer "$GITHUB_WORKSPACE/.build_start_marker" \
+                -name "*.zip" \
+                ! -iname "*clang*" \
+                ! -iname "*toolchain*" \
+                ! -iname "*llvm*" \
+                ! -iname "*gcc*" \
+                -print0 2>/dev/null || true
+            } | sort -zu | copy_matches
+            zips=("$OUT_DIR"/*.zip)
+          fi
+
+          if [ "${#zips[@]}" -eq 0 ]; then
+            echo "::error::No output .zip file was produced during the build."
+            exit 1
+          fi
+
+          (
+            cd "$OUT_DIR"
+            sha256sum *.zip > SHA256SUMS.txt
+          )
+
+          echo "Collected artifacts:"
+          ls -lh "$OUT_DIR"
+          echo "SHA-256 checksums:"
+          cat "$OUT_DIR/SHA256SUMS.txt"
+
+      - name: Upload Actions artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: AirStorm-kernel-${{ steps.clone.outputs.short_sha }}-${{ github.run_number }}
+          path: build_output/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUSTOM_TAG: ${{ inputs.release_tag }}
+          RESOLVED_BRANCH: ${{ steps.clone.outputs.branch }}
+          COMMIT_SHA: ${{ steps.clone.outputs.sha }}
+          SHORT_SHA: ${{ steps.clone.outputs.short_sha }}
+          COMMIT_SUBJECT: ${{ steps.clone.outputs.subject }}
+          BUILD_DURATION: ${{ steps.build.outputs.duration }}
+        run: |
+          TAG="${CUSTOM_TAG:-airstorm-$(date -u +%Y%m%d)-${SHORT_SHA}-r${GITHUB_RUN_NUMBER}}"
+          NOTES_FILE="$GITHUB_WORKSPACE/release_notes.md"
+
+          {
+            echo "## AirStorm Kernel Build"
+            echo ""
+            echo "- **Source:** ${KERNEL_REPO}"
+            echo "- **Branch:** \`${RESOLVED_BRANCH}\`"
+            echo "- **Commit:** \`${SHORT_SHA}\` — ${COMMIT_SUBJECT}"
+            echo "- **Build Time:** ${BUILD_DURATION}"
+            echo "- **Workflow Run:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat "$GITHUB_WORKSPACE/build_output/SHA256SUMS.txt"
+            echo '```'
+          } > "$NOTES_FILE"
+
+          gh release create "$TAG" \
+            "$GITHUB_WORKSPACE/build_output/"* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "AirStorm Kernel (${SHORT_SHA})" \
+            --notes-file "$NOTES_FILE"
+
+      - name: Write workflow summary
+        if: ${{ always() }}
+        env:
+          JOB_STATUS: ${{ job.status }}
+          RESOLVED_BRANCH: ${{ steps.clone.outputs.branch }}
+          SHORT_SHA: ${{ steps.clone.outputs.short_sha }}
+          COMMIT_SUBJECT: ${{ steps.clone.outputs.subject }}
+          BUILD_DURATION: ${{ steps.build.outputs.duration }}
+        run: |
+          {
+            echo "## AirStorm Kernel Build Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Status** | \`${JOB_STATUS}\` |"
+            echo "| **Repository** | ${KERNEL_REPO} |"
+            echo "| **Branch** | \`${RESOLVED_BRANCH:-N/A}\` |"
+            echo "| **Commit** | \`${SHORT_SHA:-N/A}\` ${COMMIT_SUBJECT:+—${COMMIT_SUBJECT}} |"
+            echo "| **Duration** | ${BUILD_DURATION:-N/A} |"
+            echo "| **Runner** | \`ubuntu-22.04\` |"
+
+            if [ -f "$GITHUB_WORKSPACE/build_output/SHA256SUMS.txt" ]; then
+              echo ""
+              echo "### Output Files & SHA-256"
+              echo '```text'
+              cat "$GITHUB_WORKSPACE/build_output/SHA256SUMS.txt"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep tmate SSH alive
+        if: ${{ always() && inputs.keep_ssh_open }}
+        run: |
+          if [ -S /tmp/tmate.sock ]; then
+            echo "=========================================="
+            echo "Keeping tmate SSH open until /tmp/stop_ssh is created."
+            echo "tmate SSH: $(tmate -S /tmp/tmate.sock display -p '#{tmate_ssh}')"
+            echo "tmate Web: $(tmate -S /tmp/tmate.sock display -p '#{tmate_web}')"
+            echo "Run 'touch /tmp/stop_ssh' inside SSH to end the job."
+            echo "=========================================="
+            while [ ! -f /tmp/stop_ssh ]; do
+              sleep 30
+            done
+          fi
