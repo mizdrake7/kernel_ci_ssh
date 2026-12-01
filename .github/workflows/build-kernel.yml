@@ -64,7 +64,7 @@ jobs:
           fi
 
           tmate -S /tmp/tmate.sock new-session -d
-          if timeout 900 tmate -S /tmp/tmate.sock wait tmate-ready; then
+          if timeout 300 tmate -S /tmp/tmate.sock wait tmate-ready; then
             SSH_CMD="$(tmate -S /tmp/tmate.sock display -p '#{tmate_ssh}')"
             WEB_URL="$(tmate -S /tmp/tmate.sock display -p '#{tmate_web}')"
             echo "=========================================="
@@ -72,7 +72,7 @@ jobs:
             echo "tmate Web: $WEB_URL"
             echo "=========================================="
           else
-            echo "::warning::tmate failed to connect within 15m; continuing build without live SSH."
+            echo "::warning::tmate failed to connect within 5m; continuing build without live SSH."
             tmate -S /tmp/tmate.sock show-messages || true
             tmate -S /tmp/tmate.sock kill-server || true
           fi
